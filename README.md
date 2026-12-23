@@ -48,8 +48,9 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--offer-connector <address\|file>` | A signed connector package an offered app needs, named `<id>-<version>-linux-<arch>.otconn`. May be given several times. |
 | `--help` | List the options. |
 
-Until this installer names a release, `--tag` is required: without it the installer stops and
-says so. Use a published OTdots version that supports offered apps.
+Without `--tag` the installer runs the version it names (`DEFAULT_TAG` in `install.sh`, now
+`0.86.0-dev-20261223-amd64`). Give `--tag` to run another published OTdots version that supports
+offered apps.
 
 ## Running it again: upgrade
 

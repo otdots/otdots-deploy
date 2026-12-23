@@ -31,7 +31,7 @@ set -euo pipefail
 
 # The OTdots version this installer runs when no --tag is given. The one place it is named:
 # .env gets it, and otdots-deploy.yml reads it from there.
-DEFAULT_TAG=REPLACE-WITH-RELEASE-TAG
+DEFAULT_TAG=0.86.0-dev-20261223-amd64
 
 # Everything runs inside main, so bash has read the whole script before any of it runs:
 # piped from curl, a command reading stdin would otherwise swallow the rest of it.
@@ -87,7 +87,8 @@ fetch_app() { # address branch folder
 
 # The "repository" an offer.json names, or nothing.
 offer_repository() {
-  tr -d '\r\n' < "$1" 2>/dev/null | sed -n 's/.*"repository"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  [ -f "$1" ] || return 0
+  tr -d '\r\n' < "$1" | sed -n 's/.*"repository"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
 offer_app() { # address-or-file description
