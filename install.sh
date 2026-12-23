@@ -21,6 +21,12 @@
 #                   <id>-<version>-linux-<arch>.otconn. In an address, {id} and {version} are
 #                   filled in from the offered apps' datum/connectors.json. May be given
 #                   several times.
+#   --build-connector <address>#<tag>
+#                   build a connector on this machine from its public Git repository at a
+#                   tag, not signed, and offer it (Docker builds its tools: about 10 minutes
+#                   the first time). {id} and {version} are filled in from the offered apps'
+#                   datum/connectors.json entries that name this repository.
+#                   May be given several times.
 #
 # Nothing offered is imported by itself: a person imports it on the Apps page. An offer
 # that cannot be laid is a warning; the platform runs all the same.
@@ -32,6 +38,9 @@ set -euo pipefail
 # The OTdots version this installer runs when no --tag is given. The one place it is named:
 # .env gets it, and otdots-deploy.yml reads it from there.
 DEFAULT_TAG=0.86.0-dev-20261223-amd64
+
+# The otconn release --build-connector packages with, from this repository's releases.
+OTCONN_VERSION=0.86.0
 
 # Everything runs inside main, so bash has read the whole script before any of it runs:
 # piped from curl, a command reading stdin would otherwise swallow the rest of it.
@@ -47,6 +56,8 @@ OFFERED="$DATA/offered"
 OFFER_APPS=()
 OFFER_TEXTS=()
 OFFER_CONNECTORS=()
+BUILD_CONNECTORS=()
+BUILDS="$DATA/connector-builds"
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -57,7 +68,9 @@ fail() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 OFFERED_NAMES=()
 LAID_APPS=()
 OFFER_NEW=""
-trap '[ -z "$OFFER_NEW" ] || rm -rf "$OFFER_NEW"' EXIT
+BUILD_WORK=""
+BUILT=()  # one "<id> <version> <repository> <commit>" per connector built (or kept) in this run
+trap '[ -z "$OFFER_NEW" ] || rm -rf "$OFFER_NEW"; [ -z "$BUILD_WORK" ] || rm -rf "$BUILD_WORK"' EXIT
 
 get() { curl -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2"; }
 
@@ -85,10 +98,11 @@ fetch_app() { # address branch folder
   done
 }
 
-# The "repository" an offer.json names, or nothing.
+# The "repository" an offer.json names, or nothing: the app's, not a built connector's.
 offer_repository() {
   [ -f "$1" ] || return 0
-  tr -d '\r\n' < "$1" | sed -n 's/.*"repository"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  tr -d '\r\n' < "$1" | sed 's/"connectors"[[:space:]]*:.*//' \
+    | sed -n 's/.*"repository"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
 offer_app() { # address-or-file description
@@ -151,13 +165,15 @@ offer_app() { # address-or-file description
   echo "Offered: $name"
 }
 
-# The connectors the apps offered in this run name, one "<id> <version>" a line. No jq on a
-# plain server: a small reader takes "id" and "version" from each entry of the file's
+# The connectors the apps offered in this run name, one "<id> <version> <repository>" a line
+# ("-" when the entry names no repository); with an app's folder name, only that app's. No jq
+# on a plain server: a small reader takes "id", "version" and "repository" from each entry of the file's
 # "connectors" list, in whatever order and layout they are written.
 wanted_connectors() {
   local app
   [ "${#LAID_APPS[@]}" -gt 0 ] || return 0
   for app in "${LAID_APPS[@]}"; do
+    [ -z "${1:-}" ] || [ "$app" = "$1" ] || continue
     [ ! -s "$OFFERED/apps/$app/connectors.json" ] || awk '
       { s = s $0 "\n" }
       END {
@@ -177,21 +193,25 @@ wanted_connectors() {
             if (substr(s, k, 1) == ":") { key = str; i = k + 1; continue }
             if (depth == 2 && key == "id") id = str
             if (depth == 2 && key == "version") ver = str
+            if (depth == 2 && key == "repository") repo = str
             key = ""; continue
           }
-          if (c == "{") { depth++; if (depth == 2) { id = ""; ver = "" } }
-          else if (c == "}") { if (depth == 2 && id != "" && ver != "") print id, ver; depth-- }
+          if (c == "{") { depth++; if (depth == 2) { id = ""; ver = ""; repo = "" } }
+          else if (c == "}") {
+            if (depth == 2 && id != "" && ver != "") print id, ver, (repo == "" ? "-" : repo)
+            depth--
+          }
           i++
         }
       }' "$OFFERED/apps/$app/connectors.json"
-  done | grep -E '^[a-z0-9._-]+ [0-9A-Za-z.+-]+$' | sort -u || true
+  done | grep -E '^[a-z0-9._-]+ [0-9A-Za-z.+-]+ [^ ]+$' | sort -u || true
 }
 
 offer_connector() { # address-or-file
   local id version one failed=0 any=0
   case "$1" in
     https://*'{id}'* | https://*'{version}'*)
-      while read -r id version; do
+      while read -r id version _; do
         any=1
         one="${1//'{id}'/$id}"; one="${one//'{version}'/$version}"
         lay_connector "$one" || failed=1
@@ -218,6 +238,146 @@ lay_connector() { # address-or-file
   echo "Offered: $name"
 }
 
+# A repository address without ".git" and a trailing "/": as the console compares them.
+plain_repository() { local a="${1%/}"; printf '%s' "${a%.git}"; }
+
+# The machine's architecture as a connector package names it.
+package_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) return 1 ;;
+  esac
+}
+
+# otconn, downloaded once into $BUILDS and checked against the release's SHA256SUMS.
+OTCONN=""
+get_otconn() { # arch
+  local name="otconn-linux-$1" dir="$BUILDS/otconn-v$OTCONN_VERSION" sums
+  local base="https://github.com/otdots/otdots-deploy/releases/download/otconn-v$OTCONN_VERSION"
+  [ -z "$OTCONN" ] || return 0
+  mkdir -p "$dir" || return 1
+  sums="$(curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS")" \
+    || { warn "could not download $base/SHA256SUMS"; return 1; }
+  sums="$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1; exit}' <<<"$sums")"
+  [[ "$sums" =~ ^[0-9a-f]{64}$ ]] || { warn "$base/SHA256SUMS names no $name."; return 1; }
+  if [ ! -x "$dir/$name" ] || ! echo "$sums  $dir/$name" | sha256sum -c --quiet - >/dev/null 2>&1; then
+    get "$base/$name" "$dir/$name.part" || { warn "could not download $base/$name"; return 1; }
+    echo "$sums  $dir/$name.part" | sha256sum -c --quiet - >/dev/null 2>&1 \
+      || { rm -f "$dir/$name.part"; warn "$base/$name does not match its SHA256SUMS; not used."; return 1; }
+    chmod 755 "$dir/$name.part" && mv -f "$dir/$name.part" "$dir/$name" || return 1
+  fi
+  OTCONN="$dir/$name"
+}
+
+# The top-level "id" or "version" of a connector.json (no jq on a plain server).
+manifest_field() { # file key
+  tr -d '\r\n' < "$1" | sed 's/"[a-z_]*"[[:space:]]*:[[:space:]]*[{[].*//' \
+    | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p"
+}
+
+build_connector() { # address#tag, with {id} and {version} possibly in either
+  local address="${1%%#*}" tag="" id version repo one one_tag failed=0 any=0
+  case "$1" in *'#'*) tag="${1#*#}" ;; esac
+  [ -n "$tag" ] || { warn "--build-connector $1 names no tag: give <address>#<tag>."; return 1; }
+  case "$1" in
+    *'{id}'* | *'{version}'*)
+      while read -r id version repo; do
+        one="${address//'{id}'/$id}"; one="${one//'{version}'/$version}"
+        [ "$(plain_repository "$repo")" = "$(plain_repository "$one")" ] || continue
+        any=1
+        one_tag="${tag//'{id}'/$id}"; one_tag="${one_tag//'{version}'/$version}"
+        build_one "$one" "$one_tag" "$id" "$version" || failed=1
+      done < <(wanted_connectors)
+      [ "$any" = 1 ] || { warn "no app offered now names a connector from $address to fill in {id} and {version}."; return 1; }
+      return "$failed"
+      ;;
+    *) build_one "$address" "$tag" "" "" ;;
+  esac
+}
+
+build_one() { # address tag [id version]: what the app expects, when it names them
+  local address="$1" tag="$2" id="$3" version="$4" arch src name commit sum log
+  [[ "$address" =~ ^https://[A-Za-z0-9.:-]+/[A-Za-z0-9._~/-]+$ ]] || { warn "not a repository address: $address"; return 1; }
+  [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]] || { warn "not a tag: $tag"; return 1; }
+  command -v git >/dev/null 2>&1 || { warn "git is not installed: a connector cannot be built without it."; return 1; }
+  arch="$(package_arch)" || { warn "connectors are built for amd64 and arm64 only; this machine is $(uname -m)."; return 1; }
+  mkdir -p "$BUILDS" || { warn "cannot write to $BUILDS."; return 1; }
+  [ -z "$BUILD_WORK" ] || rm -rf "$BUILD_WORK"
+  BUILD_WORK="$(mktemp -d "$BUILDS/work.XXXXXX")" || { BUILD_WORK=""; warn "cannot write to $BUILDS."; return 1; }
+  src="$BUILD_WORK/src"
+  GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --branch "$tag" -c advice.detachedHead=false -- "$address" "$src" \
+    || { warn "could not read tag $tag of $address."; return 1; }
+  commit="$(git -C "$src" rev-parse HEAD)" || return 1
+  [ -s "$src/connector.json" ] || { warn "$address at $tag has no connector.json: not an OTdots connector."; return 1; }
+  if [ -z "$id" ]; then
+    id="$(manifest_field "$src/connector.json" id)"; version="$(manifest_field "$src/connector.json" version)"
+  fi
+  name="$id-$version-linux-$arch.otconn"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9._-]*-[0-9][0-9A-Za-z.+-]*-linux-(amd64|arm64)\.otconn$ ]] \
+    || { warn "$address at $tag does not name a usable id and version."; return 1; }
+
+  # Built before from the same commit, and still the same file: kept.
+  if [ -f "$OFFERED/connectors/$name" ] && [ -f "$BUILDS/$name.built" ]; then
+    sum="$(sha256sum "$OFFERED/connectors/$name" | awk '{print $1}')"
+    if [ "$(cat "$BUILDS/$name.built")" = "$commit $sum" ]; then
+      echo "Already offered: $name, built from $address at $tag (${commit:0:12}); not built again."
+      BUILT+=("$id $version $(plain_repository "$address") $commit")
+      OFFERED_NAMES+=("$name")
+      rm -rf "$BUILD_WORK"; BUILD_WORK=""
+      return 0
+    fi
+  fi
+
+  get_otconn "$arch" || return 1
+  log="$BUILDS/$id-$version.log"
+  say "Building the connector $id $version on this machine, from $address at $tag. About 10 minutes the first time; later builds reuse what was downloaded"
+  if ! (cd "$src" && "$OTCONN" package . --unsigned --arch "$arch") > "$log" 2>&1; then
+    tail -n 15 "$log" >&2 || true
+    warn "building $id $version failed; the whole output is in $log."
+    return 1
+  fi
+  [ -f "$src/dist/$name" ] || { warn "the build wrote no dist/$name (connector.json names another id or version than the app?); see $log."; return 1; }
+  new_folder || return 1
+  cp -- "$src/dist/$name" "$OFFER_NEW/$name" && chmod 644 "$OFFER_NEW/$name" || return 1
+  mv -f "$OFFER_NEW/$name" "$OFFERED/connectors/$name" || return 1
+  sum="$(sha256sum "$OFFERED/connectors/$name" | awk '{print $1}')"
+  echo "$commit $sum" > "$BUILDS/$name.built" || true
+  rm -rf "$BUILD_WORK"; BUILD_WORK=""
+  BUILT+=("$id $version $(plain_repository "$address") $commit")
+  OFFERED_NAMES+=("$name")
+  echo "Offered: $name (built from ${commit:0:12}, not signed)"
+}
+
+# Each offered app's offer.json names the connectors built for it: their repository and the
+# commit they were built from, which the console shows beside "Not signed".
+note_built_connectors() {
+  local app entry id version repo commit list f body b_id b_version
+  [ "${#LAID_APPS[@]}" -gt 0 ] && [ "${#BUILT[@]}" -gt 0 ] || return 0
+  for app in "${LAID_APPS[@]}"; do
+    f="$OFFERED/apps/$app/offer.json"
+    list=""
+    while read -r id version _; do
+      for entry in "${BUILT[@]}"; do
+        read -r b_id b_version repo commit <<<"$entry"
+        [ "$b_id $b_version" = "$id $version" ] || continue
+        list="${list:+$list, }{\"id\": \"$id\", \"version\": \"$version\", \"repository\": \"$repo\", \"commit\": \"$commit\"}"
+      done
+    done < <(wanted_connectors "$app")
+    [ -n "$list" ] || continue
+    if grep -q '"connectors"' "$f"; then
+      warn "$f already names connectors; the built ones are not added to it."
+      continue
+    fi
+    body="$(cat "$f")" || continue
+    body="${body%\}*}"
+    [[ "$body" == *'{'* ]] || { warn "$f is not a JSON object; the built connectors are not added to it."; continue; }
+    if ! { printf '%s, "connectors": [%s]}\n' "$body" "$list" > "$f.new" && chmod 644 "$f.new" && mv -f "$f.new" "$f"; }; then
+      rm -f "$f.new"; warn "could not write $f."
+    fi
+  done
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) HOST_NAME="${2:?--host needs a name}"; shift 2 ;;
@@ -229,9 +389,11 @@ while [ $# -gt 0 ]; do
       [ "${#OFFER_APPS[@]}" -gt 0 ] || fail "--offer-description comes after the --offer-app it describes."
       OFFER_TEXTS[${#OFFER_APPS[@]}-1]="${2:?--offer-description needs a text}"; shift 2 ;;
     --offer-connector) OFFER_CONNECTORS+=("${2:?--offer-connector needs an address or a file}"); shift 2 ;;
+    --build-connector) BUILD_CONNECTORS+=("${2:?--build-connector needs <address>#<tag>}"); shift 2 ;;
     -h|--help)
       echo "Options: --host <name>  --dir <folder>  --tag <tag>  --file <otdots-deploy.yml>"
       echo "         --offer-app <address|file>  --offer-description <text>  --offer-connector <address|file>"
+      echo "         --build-connector <address>#<tag>"
       echo "See https://github.com/otdots/otdots-deploy#readme"
       exit 0 ;;
     *) fail "unknown option: $1 (see --help)" ;;
@@ -365,7 +527,7 @@ for _ in $(seq 1 120); do
 done
 
 # --- 5. The offers --------------------------------------------------------------
-if [ "$(( ${#OFFER_APPS[@]} + ${#OFFER_CONNECTORS[@]} ))" -gt 0 ]; then
+if [ "$(( ${#OFFER_APPS[@]} + ${#OFFER_CONNECTORS[@]} + ${#BUILD_CONNECTORS[@]} ))" -gt 0 ]; then
   say "Laying the apps and connectors to import"
   if ! grep -q '/datumspace/offered' otdots-deploy.yml; then
     warn "this otdots-deploy.yml does not show $OFFERED to core: take the newer one."
@@ -379,6 +541,12 @@ if [ "$(( ${#OFFER_APPS[@]} + ${#OFFER_CONNECTORS[@]} ))" -gt 0 ]; then
     for i in "${!OFFER_CONNECTORS[@]}"; do
       offer_connector "${OFFER_CONNECTORS[$i]}" || warn "${OFFER_CONNECTORS[$i]} is not offered; run this again, or import it on the Connector types page."
     done
+  fi
+  if [ "${#BUILD_CONNECTORS[@]}" -gt 0 ]; then
+    for i in "${!BUILD_CONNECTORS[@]}"; do
+      build_connector "${BUILD_CONNECTORS[$i]}" || warn "the connector of ${BUILD_CONNECTORS[$i]} is not offered; run this again, or import it on the Connector types page from its repository."
+    done
+    note_built_connectors
   fi
 fi
 

@@ -25,7 +25,7 @@ enter the code, then name your organisation and its first Super admin.
 - Ports 80 and 443 (the console), 4222 (NATS, for edges and the console) and 18883 (MQTT over
   TLS) free on a first install. Every other port the platform uses is bound to 127.0.0.1 only.
 - `curl`. `git` is optional: it is used to read an offered app's repository; without it only
-  apps on github.com can be offered.
+  apps on github.com can be offered, and no connector can be built.
 - bash 4.2 or newer (every current Linux distribution has it).
 
 ## Options
@@ -46,6 +46,7 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--offer-app <address\|file>` | Lay an app beside the platform, so the console shows it under **Ready to import** (see below). An `https://` address of the app's Git repository, or a `.tar.gz` file. May be given several times. |
 | `--offer-description <text>` | One sentence for the card of the `--offer-app` just before it. Only for an address: a `.tar.gz` carries its own description. No quotes, backslashes or line breaks. |
 | `--offer-connector <address\|file>` | A signed connector package an offered app needs, named `<id>-<version>-linux-<arch>.otconn`. May be given several times. |
+| `--build-connector <address>#<tag>` | Build a connector on this machine from its public Git repository at a tag, not signed, and offer it (see below). May be given several times. |
 | `--help` | List the options. |
 
 Without `--tag` the installer runs the version it names (`DEFAULT_TAG` in `install.sh`, now
@@ -103,6 +104,29 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
   the installer warns and goes on: the platform runs all the same. Run it again, or import the
   app on the Apps page by its address. An offer is replaced only once its new version is laid
   in full; two apps with the same repository name cannot be offered at once.
+
+## Building a connector on the machine
+
+Instead of a package, an app's publisher can have the installer build the connector from its
+source:
+
+```
+  --build-connector "https://github.com/<owner>/<connector>#v{version}"
+```
+
+The installer downloads `otconn` (the connector packaging tool, from this repository's
+releases, checked against their `SHA256SUMS`), clones the repository at the tag, builds the
+connector for this machine's architecture and lays it in `~/otdots/offered/connectors/`. In the
+address, `{id}` and `{version}` are filled in from the offered apps' `datum/connectors.json`
+entries that name the same repository. The build runs in Docker and takes about 10 minutes the
+first time; later builds reuse what was downloaded. It works in
+`~/otdots/connector-builds/`, which keeps `otconn`, the last build's output of each connector and a
+note of what was built, and nothing of the source.
+
+A connector built this way is **not signed**. The app's `offer.json` names the repository and
+the commit it was built from, and the console shows them beside **Not signed**; importing it
+asks for **I trust this source**. Running the installer again does not build the same id,
+version and commit twice. A build that fails is a warning: the app is still offered.
 
 ## Licence
 
