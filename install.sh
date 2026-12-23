@@ -516,11 +516,13 @@ origin=$(sed -n 's/^OTDOTS_CONSOLE_ORIGIN=//p' .env)
 code=""
 for _ in $(seq 1 120); do
   logs=$(docker compose logs datumcore 2>/dev/null || true)
-  if [[ "$logs" == *"first installation"* ]]; then
+  # On a run over an existing install core may not restart, so its log can still
+  # hold the first start's line after the code was used: ask core itself.
+  if [[ "$logs" == *"first installation"* ]] || [ "$UPGRADE" = 1 ]; then
     code=$(docker compose exec -T datumcore ./datumcore setup-code 2>/dev/null | grep -Eo '[0-9]{4}-[0-9]{4}' | head -1 || true)
     [ -n "$code" ] && break
   fi
-  if [ "$UPGRADE" = 1 ] && [[ "$logs" != *"first installation"* ]] && curl -ksf -o /dev/null "https://127.0.0.1/"; then
+  if [ "$UPGRADE" = 1 ] && curl -ksf -o /dev/null "https://127.0.0.1/"; then
     break
   fi
   sleep 5
