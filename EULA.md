@@ -6,7 +6,7 @@ Version: 1.0, dated \[date\].
 
 1.1 This End User Licence Agreement (“Agreement”) is between **OTdots B.V.**, a private limited company registered in the Netherlands under Chamber of Commerce (KvK) number 42003141, with its registered office at Kastanjelaan 400, 5616 LZ Eindhoven, the Netherlands, VAT number NL869236143B01 (“OTdots”, “we”), and the organisation that installs, accesses or uses the Software (“Customer”, “you”).
 
-1.2 You accept this Agreement when an authorised person ticks “I accept” in the Software, passes the installer’s acceptance option, or signs an order that refers to it. The person who accepts confirms that they may bind the Customer. If you do not accept, do not install or use the Software.
+1.2 You accept this Agreement when an authorised person ticks “I accept” in the Software, answers yes when the installer asks or passes its acceptance option, or signs an order that refers to it. The person who accepts confirms that they may bind the Customer. If you do not accept, do not install or use the Software.
 
 1.3 If you have a signed agreement with OTdots that covers the Software, that agreement takes precedence where it differs from this one.
 
