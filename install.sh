@@ -407,6 +407,16 @@ if [ -z "$TAG" ]; then
   TAG="$DEFAULT_TAG"
 fi
 [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "not an image tag: $TAG (letters, digits, '.', '_' and '-' only)."
+# A name other computers can reach resolves to an address outside 127.0.0.0/8; a name
+# only this machine knows (Ubuntu's "<name>.localdomain" in /etc/hosts) resolves to 127.0.1.1.
+name_leaves_machine() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | grep -qv '^127\.'; }
+# The address this machine uses on its network: the source of its default route.
+machine_address() {
+  local a
+  a="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
+  [ -n "$a" ] || a="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  printf '%s' "$a"
+}
 valid_host() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]; }
 [ -z "$HOST_NAME" ] || valid_host "$HOST_NAME" || fail "not a host name: $HOST_NAME (a name or IPv4 address, optionally with :port)."
 
@@ -483,6 +493,14 @@ else
   fi
   if [ -z "$HOST_NAME" ]; then
     HOST_NAME="$(hostname -f 2>/dev/null || hostname)"
+    if ! name_leaves_machine "$HOST_NAME"; then
+      local ip
+      ip="$(machine_address)"
+      if [ -n "$ip" ]; then
+        warn "this machine's name, $HOST_NAME, leads only back to this machine, so other computers cannot open it. The console is at this machine's address, $ip. Give a name people can reach with --host <name>."
+        HOST_NAME="$ip"
+      fi
+    fi
     valid_host "$HOST_NAME" || fail "this machine's name, $HOST_NAME, cannot be a console address. Give one with --host <name>."
   fi
   say "Writing $DIR/.env (console at https://$HOST_NAME, new random database passwords)"
