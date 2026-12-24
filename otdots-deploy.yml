@@ -127,6 +127,8 @@ services:
     logging: *default-logging
     image: clickhouse/clickhouse-server:25.5
     container_name: clickhouse
+    # Crash reports to the makers off.
+    command: ["--", "--send_crash_reports.enabled=false"]
     networks:
       - app-network
     environment:
