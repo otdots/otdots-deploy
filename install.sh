@@ -9,6 +9,8 @@
 #   --dir <folder>  where the compose file and .env live (default: ~/otdots-deploy)
 #   --tag <tag>     the OTdots version (image tag) to run (default: DEFAULT_TAG below)
 #   --file <path>   use this otdots-deploy.yml instead of downloading it
+#   --accept-eula   accept the End User Licence Agreement (EULA.md) on behalf of your
+#                   organisation without being asked, for unattended installs
 #   --offer-app <address|file>
 #                   lay an app beside the platform: the Apps page then shows it under
 #                   "Ready to import". An https address of its Git repository, with #branch
@@ -49,6 +51,11 @@ DEFAULT_TAG=latest-amd64
 # The otconn release --build-connector packages with, from this repository's releases.
 OTCONN_VERSION=0.86.0
 
+# The End User Licence Agreement a customer accepts before an install: EULA.md of this
+# repository. show_eula prints its first lines; change them together with that file.
+EULA_VERSION=1.0
+EULA_LINK=https://github.com/otdots/otdots-deploy/blob/main/EULA.md
+
 # Everything runs inside main, so bash has read the whole script before any of it runs:
 # piped from curl, a command reading stdin would otherwise swallow the rest of it.
 main() {
@@ -69,11 +76,15 @@ UPDATE=0
 UNINSTALL=0
 KEEP_DATA=0
 YES=0
+ACCEPT_EULA=0
 # In --dir: the images this installer downloaded that were not on the machine before, and the
 # images and volumes an --uninstall --keep-data left. One "image <name>" or "volume <name>" a line.
 RECORD=.otdots-installed
 # In --dir, only after a download that failed: what Docker said.
 PULL_LOG=otdots-pull.log
+# In --dir: when, how and by which user of this machine the EULA was accepted, a line each time.
+EULA_NOTE=eula-accepted.txt
+ACCEPTED=""
 LIMIT_REACHED="Docker Hub's download limit was reached for this machine (anonymous downloads are limited). Nothing was changed. Try again in a few hours, or sign in first with: docker login"
 
 say()  { printf '\n==> %s\n' "$*"; }
@@ -402,6 +413,53 @@ need_docker() {
   docker info >/dev/null 2>&1 || fail "this user cannot use Docker. Add it to the docker group (sudo usermod -aG docker \$USER), log in again, and rerun."
 }
 
+show_eula() {
+  say "OTdots runs under the OtDots End User Licence Agreement, version $EULA_VERSION. Read it here:"
+  cat <<EOF
+  $EULA_LINK
+
+It begins:
+
+  1.1 This End User Licence Agreement ("Agreement") is between OTdots B.V., a private limited
+  company registered in the Netherlands [...], and the organisation that installs, accesses or
+  uses the Software ("Customer", "you").
+
+  1.2 You accept this Agreement when an authorised person ticks "I accept" in the Software,
+  passes the installer's acceptance option, or signs an order that refers to it. The person who
+  accepts confirms that they may bind the Customer. If you do not accept, do not install or use
+  the Software.
+
+EOF
+}
+
+eula_line() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) End User Licence Agreement $EULA_VERSION accepted $1 by $(id -un)"; }
+
+# Before anything is changed. An acceptance is noted in $EULA_NOTE on this machine once the
+# install goes ahead, and sent nowhere.
+accept_eula() {
+  local answer=""
+  if [ "$ACCEPT_EULA" = 1 ]; then
+    show_eula
+    echo "End User Licence Agreement $EULA_VERSION: accepted by --accept-eula."
+    ACCEPTED="$(eula_line "with --accept-eula")"
+    return 0
+  fi
+  if ! { : < /dev/tty; } 2>/dev/null; then
+    show_eula
+    fail "there is no terminal to ask on. Read the End User Licence Agreement, and add --accept-eula to accept it on behalf of your organisation. Nothing was changed."
+  fi
+  # On the terminal, like the question: the output may go to a file.
+  show_eula > /dev/tty
+  printf 'Do you accept the End User Licence Agreement %s on behalf of your organisation? [y/N] ' "$EULA_VERSION" > /dev/tty
+  IFS= read -r answer < /dev/tty || true
+  case "$answer" in
+    [yY] | [yY][eE][sS])
+      echo "End User Licence Agreement $EULA_VERSION: accepted."
+      ACCEPTED="$(eula_line "at the installer's question")" ;;
+    *) fail "the End User Licence Agreement was not accepted. Nothing was changed." ;;
+  esac
+}
+
 # What an earlier run noted under "image" or "volume"; nothing when there is no record.
 recorded() { [ ! -f "$RECORD" ] || sed -n "s/^$1 //p" "$RECORD"; }
 
@@ -651,7 +709,7 @@ uninstall() {
     case " $DATA_FOLDERS " in
       *" ${f##*/} "*) if [ -L "$f" ]; then others+=("$f (a link; what it leads to stays)"); else folders+=("${f##*/}"); fi ;;
       *)
-        if [ "$DIR" = "$DATA" ]; then case "${f##*/}" in .env | otdots-deploy.yml | "$RECORD" | "$PULL_LOG") continue ;; esac; fi
+        if [ "$DIR" = "$DATA" ]; then case "${f##*/}" in .env | otdots-deploy.yml | "$RECORD" | "$PULL_LOG" | "$EULA_NOTE") continue ;; esac; fi
         [ "$f" = "$DIR" ] || others+=("$f") ;;
     esac
   done
@@ -779,7 +837,7 @@ uninstall() {
     warn "some data could not be deleted, so $DIR is kept. Delete it with sudo, or run this again."
     failed=1
   else
-    rm -f otdots-deploy.yml otdots-deploy.yml.new .env "$RECORD" "$PULL_LOG"
+    rm -f otdots-deploy.yml otdots-deploy.yml.new .env "$RECORD" "$PULL_LOG" "$EULA_NOTE"
     cd /
     rmdir "$DIR" 2>/dev/null || left+=("$DIR (holds other files)")
     [ ! -d "$DATA" ] || rmdir "$DATA" 2>/dev/null || [ "${#others[@]}" -gt 0 ] || left+=("$DATA")
@@ -826,8 +884,11 @@ while [ $# -gt 0 ]; do
     --uninstall) UNINSTALL=1; shift ;;
     --keep-data) KEEP_DATA=1; shift ;;
     --yes) YES=1; shift ;;
+    --accept-eula) ACCEPT_EULA=1; shift ;;
     -h|--help)
       echo "Options: --host <name>  --dir <folder>  --tag <tag>  --file <otdots-deploy.yml>"
+      echo "         --accept-eula               accept the End User Licence Agreement without being asked:"
+      echo "                                     $EULA_LINK"
       echo "         --offer-app <address|file>  --offer-description <text>  --offer-connector <address|file>"
       echo "         --build-connector <address>#<tag>"
       echo "         --update                    newest images of the installed version, or of --tag; keeps all data"
@@ -907,6 +968,7 @@ fi
 
 mem_gb=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
 [ "$mem_gb" -ge 7 ] || fail "OTdots needs at least 8 GB of memory; this machine has ${mem_gb} GB."
+[ "$UPDATE" = 1 ] || accept_eula
 mkdir -p "$DATA"
 # Before the first start, as this user: Docker would make a missing folder as root.
 mkdir -p "$OFFERED/apps" "$OFFERED/connectors" 2>/dev/null || true
@@ -992,6 +1054,7 @@ else
   echo "OTDOTS_IMAGE_TAG=$TAG" >> .env
 fi
 echo "OTdots version: $TAG"
+[ -z "$ACCEPTED" ] || echo "$ACCEPTED" >> "$EULA_NOTE"
 
 # --- 5. Start -----------------------------------------------------------------
 say "Starting OTdots"

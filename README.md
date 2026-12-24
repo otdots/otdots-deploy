@@ -13,6 +13,13 @@ the OTdots images from Docker Hub (`otdots/*`), starts them and prints the conso
 the **set-up code**. Open the console (the certificate is self-signed until you add your own),
 enter the code, then name your organisation and its first Super admin.
 
+Before it changes anything, the installer shows where the
+[End User Licence Agreement](EULA.md) of the OTdots platform is and asks whether you accept it on
+behalf of your organisation; any answer but `y` or `yes` stops it. For an unattended install, read
+the agreement first and add `--accept-eula`, which accepts it without asking; without a terminal
+the installer stops unless you give it. `--update` and `--uninstall` do not ask. Your
+acceptance is noted in `~/otdots-deploy/eula-accepted.txt` on this machine and sent nowhere.
+
 ## Requirements
 
 - Linux on amd64 (x86_64).
@@ -43,6 +50,7 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--dir <folder>` | Where `otdots-deploy.yml` and `.env` live. Default: `~/otdots-deploy`. |
 | `--tag <version>` | The OTdots version to run (the tag of the `otdots/*` images). Default: the version this installer names. |
 | `--file <path>` | Use this `otdots-deploy.yml` instead of downloading the one from this repository. |
+| `--accept-eula` | Accept the [End User Licence Agreement](EULA.md) on behalf of your organisation without being asked. For unattended installs. |
 | `--offer-app <address\|file>` | Lay an app beside the platform, so the console shows it under **Ready to import** (see below). An `https://` address of the app's Git repository, or a `.tar.gz` file. May be given several times. |
 | `--offer-description <text>` | One sentence for the card of the `--offer-app` just before it. Only for an address: a `.tar.gz` carries its own description. No quotes, backslashes or line breaks. |
 | `--offer-connector <address\|file>` | A signed connector package an offered app needs, named `<id>-<version>-linux-<arch>.otconn`. May be given several times. |
@@ -59,7 +67,7 @@ apps, for example `--tag 0.87.0-amd64`.
 
 ## Running it again: upgrade
 
-Run the same command again to upgrade. It takes the newer `otdots-deploy.yml` from this
+Run the same command again to upgrade (it asks about the End User Licence Agreement again). It takes the newer `otdots-deploy.yml` from this
 repository and the newest released images (or those of `--tag`), and restarts what changed.
 The compose file always comes from this repository's `main` branch, whatever `--tag` names;
 to keep an earlier one, give it with `--file`.
@@ -131,6 +139,7 @@ without asking. An install in another folder needs the same `--dir` as when it w
 | `~/otdots-deploy/.env` | the console address, this install's own database passwords and the OTdots version. Keep it private; never share it. |
 | `~/otdots-deploy/.otdots-installed` | the images this installer downloaded and what `--keep-data` left, for `--uninstall` |
 | `~/otdots-deploy/otdots-pull.log` | only after a download that failed: what Docker said |
+| `~/otdots-deploy/eula-accepted.txt` | when, how and by which user of this machine the End User Licence Agreement was accepted |
 | `~/otdots/` | all data, the licence and the keys |
 | `~/otdots/offered/` | apps and connectors laid beside the install (read-only to the platform) |
 
@@ -193,4 +202,4 @@ version and commit twice. A build that fails is a warning: the app is still offe
 ## Licence
 
 This installer is licensed under Apache-2.0. The OTdots platform it installs runs under the
-OTdots licence; see your licence agreement.
+[End User Licence Agreement](EULA.md), unless you have a signed agreement with OTdots.
