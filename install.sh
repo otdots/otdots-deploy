@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OTdots installer (otdots-deploy): install or upgrade the OTdots platform, and offer apps.
+# OTdots installer (otdots-deploy): install, update or remove the OTdots platform, and offer apps.
 # (Scripts that download this one check the line above before they run it; keep it.)
 #
 #   curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash
@@ -27,6 +27,12 @@
 #                   the first time). {id} and {version} are filled in from the offered apps'
 #                   datum/connectors.json entries that name this repository.
 #                   May be given several times.
+#   --update        update the install in --dir: the newest images of the version in its .env
+#                   (or of --tag, which .env then keeps). Data, passwords and licence stay.
+#   --uninstall     remove the install in --dir: containers, networks, volumes, data and images.
+#                   Lists them first and deletes only after you type yes.
+#   --keep-data     with --uninstall: keep the data, the volumes and .env (its passwords open the data)
+#   --yes           with --uninstall: do not ask, for scripts
 #
 # Nothing offered is imported by itself: a person imports it on the Apps page. An offer
 # that cannot be laid is a warning; the platform runs all the same.
@@ -58,6 +64,13 @@ OFFER_TEXTS=()
 OFFER_CONNECTORS=()
 BUILD_CONNECTORS=()
 BUILDS="$DATA/connector-builds"
+UPDATE=0
+UNINSTALL=0
+KEEP_DATA=0
+YES=0
+# In --dir: the images this installer downloaded that were not on the machine before, and the
+# volumes an --uninstall --keep-data left. One "image <name>" or "volume <name>" a line.
+RECORD=.otdots-installed
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -378,6 +391,366 @@ note_built_connectors() {
   done
 }
 
+# --- Update and remove ------------------------------------------------------------
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || fail "Docker is not installed. Install Docker Engine: https://docs.docker.com/engine/install/"
+  docker info >/dev/null 2>&1 || fail "this user cannot use Docker. Add it to the docker group (sudo usermod -aG docker \$USER), log in again, and rerun."
+}
+
+# What an earlier run noted under "image" or "volume"; nothing when there is no record.
+recorded() { [ ! -f "$RECORD" ] || sed -n "s/^$1 //p" "$RECORD"; }
+
+env_value() { [ ! -f "$DIR/.env" ] || sed -n "s/^$1=//p" "$DIR/.env" | tail -1; }
+
+# Moves into the folder of an existing install, or stops.
+enter_install() {
+  local given="$DIR"
+  DIR="$(cd "$DIR" 2>/dev/null && pwd)" || fail "OTdots is not installed in $given: there is no such folder. Name its folder with --dir <folder>."
+  cd "$DIR"
+  if ! grep -q '^OTDOTS_' .env 2>/dev/null && ! grep -q 'otdots/datumcore' otdots-deploy.yml 2>/dev/null; then
+    fail "OTdots is not installed in $DIR. Name its folder with --dir <folder>."
+  fi
+}
+
+# This install's containers, into OWN_IDS, OWN_NAMES, OWN_IMAGES, OWN_NETS and OWN_VOLUMES:
+# the ones Compose made from the otdots-deploy.yml in $DIR, and the ones the platform started
+# itself (the edge, app servers, editors), which Compose does not know. Those carry an OTdots
+# label and use this install's data folders or its networks. OTHERS lists every other
+# container that uses the data folders.
+find_containers() {
+  local us=$'\x1f' rs=$'\x1e' format all line id name image dir files role edge nets mounts m n own pass
+  OWN_IDS=(); OWN_NAMES=(); OWN_IMAGES=(); OWN_NETS=(); OWN_VOLUMES=(); OTHERS=(); PROJECT=""; FOUND_DATA=0; ELSEWHERE=""
+  all="$(docker ps -aq)" || fail "docker ps failed."
+  [ -n "$all" ] || return 0
+  format="{{.Id}}$us{{.Name}}$us{{.Config.Image}}"
+  format+="$us{{with index .Config.Labels \"com.docker.compose.project.working_dir\"}}{{.}}{{end}}"
+  format+="$us{{with index .Config.Labels \"com.docker.compose.project.config_files\"}}{{.}}{{end}}"
+  format+="$us{{with index .Config.Labels \"com.docker.compose.project\"}}{{.}}{{end}}"
+  format+="$us{{with index .Config.Labels \"com.otdots.role\"}}{{.}}{{end}}"
+  format+="$us{{with index .Config.Labels \"datum.app.edge\"}}{{.}}{{end}}{{with index .Config.Labels \"datum.dev.edge\"}}{{.}}{{end}}{{with index .Config.Labels \"datum.ide.edge\"}}{{.}}{{end}}"
+  format+="$us{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}}$rs{{end}}"
+  format+="$us{{range .Mounts}}{{if eq .Type \"volume\"}}v{{.Name}}{{else}}b{{.Source}}{{end}}$rs{{end}}"
+  # A container that goes away meanwhile is only missing from the output.
+  # shellcheck disable=SC2086
+  all="$(docker inspect --type container --format "$format" $all 2>/dev/null || true)"
+  if [ -z "$all" ]; then
+    [ -n "$(docker ps -aq)" ] || return 0
+    fail "docker inspect failed, so this machine's containers are unknown."
+  fi
+  for pass in compose platform; do
+    while IFS="$us" read -r id name image dir files line role edge nets mounts; do
+      [ -n "$id" ] || continue
+      own=0
+      if [ -n "$dir" ]; then
+        case "$files" in
+          *otdots-deploy.yml*)
+            if [ "$dir" = "$DIR" ] || [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$(pwd -P)" ]; then
+              own=1
+            elif uses_data "$mounts"; then
+              ELSEWHERE="$dir"
+            fi ;;
+        esac
+        if [ "$pass" = platform ]; then
+          [ "$own" = 1 ] || note_other "${name#/}" "$mounts"
+          continue
+        fi
+        [ "$own" = 1 ] || continue
+        PROJECT="$line"
+      else
+        [ "$pass" = platform ] || continue
+        if [ -n "$role$edge" ] && uses_data "$mounts"; then own=1; fi
+        # "coreedge-xuid" is the edge every install has; another edge on this machine has its own.
+        if [ "$own" = 0 ] && [ "$edge" = coreedge-xuid ]; then
+          while IFS= read -r -d "$rs" n; do
+            case " ${OWN_NETS[*]-} " in *" $n "*) own=1 ;; esac
+          done <<<"$nets"
+        fi
+        [ "$own" = 1 ] || { note_other "${name#/}" "$mounts"; continue; }
+      fi
+      ! uses_data "$mounts" || FOUND_DATA=1
+      OWN_IDS+=("$id"); OWN_NAMES+=("${name#/}"); OWN_IMAGES+=("$image")
+      while IFS= read -r -d "$rs" n; do
+        case "$n" in bridge | host | none) ;; *) OWN_NETS+=("$n") ;; esac
+      done <<<"$nets"
+      while IFS= read -r -d "$rs" m; do
+        case "$m" in v*) OWN_VOLUMES+=("${m#v}") ;; esac
+      done <<<"$mounts"
+    done <<<"$all"
+  done
+}
+
+# The folders the platform keeps in $DATA. Anything else there (another edge's folder, a
+# person's own files) is not this install's, and stays.
+DATA_FOLDERS="app_releases app_versions apps-www connector-builds datumcore datumedge ide-egress nginx offered"
+
+uses_data() { # mounts, as find_containers reads them
+  local m f
+  while IFS= read -r -d $'\x1e' m; do
+    for f in $DATA_FOLDERS; do
+      case "$m/" in "b$DATA/$f/"*) return 0 ;; esac
+    done
+  done <<<"$1"
+  return 1
+}
+note_other() { # name mounts
+  if uses_data "$2"; then OTHERS+=("$1"); return 0; fi
+  case $'\x1e'"$2" in *$'\x1e'"b$DATA"$'\x1e'*) OTHERS+=("$1") ;; esac
+}
+
+# Another user's ~/otdots is another folder: Compose would start on empty data, and an
+# uninstall would look for the data in the wrong place.
+check_home() {
+  [ -z "$ELSEWHERE" ] || fail "the OTdots that keeps its data in $DATA is installed in $ELSEWHERE, not in $DIR. Give --dir $ELSEWHERE. Nothing was changed."
+  # After a half finished --uninstall only containers without data may be left.
+  case " ${OWN_NAMES[*]-} " in *" postgres "* | *" datumcore "*) ;; *) return 0 ;; esac
+  [ "$FOUND_DATA" = 1 ] || fail "the OTdots in $DIR does not keep its data in $DATA. Run this as the user who installed it."
+}
+
+# Before a pull: which images of the compose file are not on this machine yet.
+record_images() { # compose options
+  local image
+  while IFS= read -r image; do
+    [ -n "$image" ] || continue
+    docker image inspect "$image" >/dev/null 2>&1 && continue
+    grep -qxF "image $image" "$RECORD" 2>/dev/null || echo "image $image" >> "$RECORD"
+  done < <(OTDOTS_IMAGE_TAG="$TAG" docker compose "$@" config --images 2>/dev/null | sort -u)
+}
+
+# The images to delete, into IMAGES: the recorded ones, and the otdots/* ones of this install's
+# version. An earlier download of a version that moved on has no tag any more: it is named by
+# its ID, with "(older download of <name>)" after it. LEFT_IMAGES: other images of the compose
+# file, which were here before or which an older installer did not record.
+find_images() {
+  local tag="" image repos="" others="" id
+  local -A seen=()
+  IMAGES=(); LEFT_IMAGES=()
+  tag="$(env_value OTDOTS_IMAGE_TAG)"
+  if [ -f otdots-deploy.yml ]; then # an --uninstall --keep-data has deleted it
+    repos="$(sed -n 's/^ *image: *\(otdots\/[a-z0-9_-]*\):.*/\1/p' otdots-deploy.yml | sort -u)"
+    others="$(sed -n 's/^ *image: *\([^ $]*\)$/\1/p' otdots-deploy.yml | sort -u)"
+  fi
+  while IFS= read -r image; do
+    [ -n "$image" ] && [ -z "${seen[$image]-}" ] || continue
+    seen[$image]=1
+    docker image inspect "${image%% *}" >/dev/null 2>&1 || continue
+    IMAGES+=("$image")
+  done < <(
+    recorded image
+    for image in ${OWN_IMAGES[@]+"${OWN_IMAGES[@]}"}; do case "$image" in otdots/*) echo "$image" ;; esac; done
+    [ -z "$tag" ] || for image in $repos; do echo "$image:$tag"; done
+    docker images --filter dangling=true --format '{{.Repository}} {{.ID}}' \
+      | while read -r image id; do
+          case " ${repos//$'\n'/ } " in *" $image "*) echo "$id (older download of $image)" ;; esac
+        done
+  )
+  while IFS= read -r image; do
+    [ -n "$image" ] && [ -z "${seen[$image]-}" ] || continue
+    seen[$image]=1
+    LEFT_IMAGES+=("$image")
+  done < <(
+    for image in $others; do
+      ! docker image inspect "$image" >/dev/null 2>&1 || echo "$image"
+      docker images --filter dangling=true --format '{{.ID}}' "${image%:*}"
+    done
+    for image in $repos; do docker images --format '{{.Repository}}:{{.Tag}}' "$image" | grep -v '<none>' || true; done
+  )
+}
+
+# The networks and volumes to delete, into NETS and VOLUMES.
+find_networks_and_volumes() {
+  local name label
+  local -A seen=()
+  NETS=(); VOLUMES=()
+  while IFS= read -r name; do
+    [ -n "$name" ] && [ -z "${seen[$name]-}" ] || continue
+    seen[$name]=1
+    label="$(docker network inspect --format '{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}/{{with index .Labels "datum.app.edge"}}{{.}}{{end}}{{with index .Labels "datum.ide.edge"}}{{.}}{{end}}' "$name" 2>/dev/null)" || continue
+    case "$label" in "$PROJECT/" | /coreedge-xuid) NETS+=("$name") ;; esac
+  done < <(
+    printf '%s\n' ${OWN_NETS[@]+"${OWN_NETS[@]}"}
+    for name in app-network ide-net; do
+      docker network ls --format '{{.Name}}' --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.network=$name"
+    done
+  )
+  seen=()
+  while IFS= read -r name; do
+    [ -n "$name" ] && [ -z "${seen[$name]-}" ] || continue
+    seen[$name]=1
+    label="$(docker volume inspect --format '{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}' "$name" 2>/dev/null)" || continue
+    # The compose file's volume, the edge's "ramdisk", and the unnamed ones of the containers.
+    if [ "$label" = "$PROJECT" ] || [ "$name" = ramdisk ] || [[ "$name" =~ ^[0-9a-f]{64}$ ]]; then VOLUMES+=("$name"); fi
+  done < <(
+    printf '%s\n' ${OWN_VOLUMES[@]+"${OWN_VOLUMES[@]}"}
+    recorded volume
+    docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.volume=ramdisk"
+  )
+}
+
+# Containers write the data as root and as their own users, so a container deletes it: this
+# user may not. It is also on every install, as its database.
+CLEANER=postgres:16
+
+uninstall() {
+  local f item answer="" failed=0 folders=() others=() left=() pass
+
+  need_docker
+  enter_install
+  find_containers
+  check_home
+  if [ -z "$PROJECT" ]; then
+    PROJECT="$(env_value COMPOSE_PROJECT_NAME)"
+    [ -n "$PROJECT" ] || PROJECT="$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g; s/^[_-]*//')"
+  fi
+  find_networks_and_volumes
+  find_images
+  for f in "$DATA"/* "$DATA"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case " $DATA_FOLDERS " in
+      *" ${f##*/} "*) if [ -L "$f" ]; then others+=("$f (a link; what it leads to stays)"); else folders+=("${f##*/}"); fi ;;
+      *)
+        if [ "$DIR" = "$DATA" ]; then case "${f##*/}" in .env | otdots-deploy.yml | "$RECORD") continue ;; esac; fi
+        [ "$f" = "$DIR" ] || others+=("$f") ;;
+    esac
+  done
+  if [ "$KEEP_DATA" = 0 ] && [ "${#folders[@]}" -gt 0 ]; then
+    [ "${#OTHERS[@]}" -eq 0 ] || fail "containers that are not part of this install use its data in $DATA: ${OTHERS[*]}. Remove them first, or keep the data with --keep-data. Nothing was deleted."
+    [ ! -e "$DATA/.git" ] || fail "$DATA is also a Git checkout, so its folders may not be OTdots data. Move the checkout away, or keep the data with --keep-data. Nothing was deleted."
+  fi
+
+  if [ "$KEEP_DATA" = 1 ]; then
+    # Without them nobody can open the data that stays; the containers still know them.
+    for item in OTDOTS_CLICKHOUSE_PASSWORD OTDOTS_POSTGRES_PASSWORD OTDOTS_POSTGRES_APP_PASSWORD; do
+      [ -n "$(env_value "$item")" ] || fail "$DIR/.env has no $item, and the data that stays cannot be opened without it. The containers still hold the passwords: write them into $DIR/.env first. Nothing was deleted."
+    done
+  fi
+
+  say "This removes OTdots from this machine. It deletes:"
+  list "Containers" ${OWN_NAMES[@]+"${OWN_NAMES[@]}"}
+  list "Networks" ${NETS[@]+"${NETS[@]}"}
+  if [ "$KEEP_DATA" = 0 ]; then
+    list "Volumes" ${VOLUMES[@]+"${VOLUMES[@]}"}
+    list "Data, with the licence and the keys" ${folders[@]+"${folders[@]/#/$DATA/}"}
+  fi
+  list "Images" ${IMAGES[@]+"${IMAGES[@]}"}
+  if [ "$KEEP_DATA" = 0 ]; then
+    list "Install folder" "$DIR (otdots-deploy.yml, .env)"
+  else
+    list "Compose file" "$DIR/otdots-deploy.yml"
+    echo
+    echo "It keeps:"
+    list "Data, with the licence and the keys" ${folders[@]+"${folders[@]/#/$DATA/}"}
+    list "Volumes" ${VOLUMES[@]+"${VOLUMES[@]}"}
+    list "The passwords that open the data" "$DIR/.env"
+  fi
+  if [ "$KEEP_DATA" = 0 ] && [ "${#others[@]}" -gt 0 ]; then
+    echo; list "Not touched, not made by this installer" "${others[@]}"
+  fi
+
+  if [ "$YES" = 0 ]; then
+    { : < /dev/tty; } 2>/dev/null || fail "there is no terminal to ask on. Add --yes to remove without asking. Nothing was deleted."
+    if [ "$KEEP_DATA" = 0 ]; then
+      printf '\nThe data cannot be brought back. Type yes to delete all of this: ' > /dev/tty
+    else
+      printf '\nType yes to go on: ' > /dev/tty
+    fi
+    IFS= read -r answer < /dev/tty || true
+    [ "$answer" = yes ] || fail "not confirmed. Nothing was deleted."
+  fi
+
+  if [ "$KEEP_DATA" = 0 ] && [ "${#folders[@]}" -gt 0 ] && ! docker image inspect "$CLEANER" >/dev/null 2>&1; then
+    say "Downloading $CLEANER, which deletes the data files this user may not"
+    docker pull --quiet "$CLEANER" >/dev/null || fail "could not download $CLEANER. Nothing was deleted."
+    IMAGES+=("$CLEANER")
+  fi
+  if [ "$KEEP_DATA" = 1 ]; then
+    for item in ${VOLUMES[@]+"${VOLUMES[@]}"}; do
+      grep -qxF "volume $item" "$RECORD" 2>/dev/null || echo "volume $item" >> "$RECORD"
+    done
+  fi
+
+  say "Stopping and removing the containers"
+  # Core first, then the edge: each would start again what it looks after. A second look
+  # finds what they started meanwhile.
+  for pass in 1 2 3; do
+    [ "${#OWN_IDS[@]}" -gt 0 ] || break
+    for f in datumcore datumedgectrl coreedgenode; do
+      for item in "${!OWN_NAMES[@]}"; do
+        [ "${OWN_NAMES[$item]}" != "$f" ] || docker stop -t 60 "${OWN_IDS[$item]}" >/dev/null 2>&1 || true
+      done
+    done
+    docker stop -t 60 "${OWN_IDS[@]}" >/dev/null 2>&1 || true
+    docker rm -f "${OWN_IDS[@]}" >/dev/null 2>&1 || true
+    find_containers
+  done
+  [ "${#OWN_IDS[@]}" -eq 0 ] || fail "could not remove the containers ${OWN_NAMES[*]}. The data, the images and $DIR are still there; run this again."
+
+  for item in ${NETS[@]+"${NETS[@]}"}; do
+    docker network rm "$item" >/dev/null 2>&1 || left+=("network $item (in use)")
+  done
+  if [ "$KEEP_DATA" = 0 ]; then
+    for item in ${VOLUMES[@]+"${VOLUMES[@]}"}; do
+      docker volume rm "$item" >/dev/null 2>&1 || left+=("volume $item (in use)")
+    done
+    if [ "${#folders[@]}" -gt 0 ]; then
+      say "Deleting the data in $DATA"
+      # One file system: a disk or share mounted inside is not emptied.
+      docker run --rm --network none --user 0 --userns host --security-opt label=disable --entrypoint rm \
+        --mount "type=bind,source=$DATA,target=/data" "$CLEANER" \
+        -rf --one-file-system -- "${folders[@]/#//data/}" || true
+      for f in "${folders[@]}"; do [ ! -e "$DATA/$f" ] || left+=("$DATA/$f"); done
+    fi
+  fi
+
+  say "Deleting the images"
+  for item in ${IMAGES[@]+"${IMAGES[@]}"}; do
+    # Without force: Docker keeps an image another container uses.
+    docker image rm "${item%% *}" >/dev/null 2>&1 || ! docker image inspect "${item%% *}" >/dev/null 2>&1 || left+=("image $item (in use)")
+  done
+
+  if [ "$KEEP_DATA" = 1 ]; then
+    rm -f otdots-deploy.yml otdots-deploy.yml.new
+    # "kept" tells the next install that this is no first start.
+    [ ! -f "$RECORD" ] || sed -i '/^image /d; /^kept$/d' "$RECORD"
+    echo kept >> "$RECORD"
+    echo
+    echo "OTdots is removed; its data is kept."
+    echo "  Data:      $DATA"
+    echo "  Passwords: $DIR/.env (the data cannot be opened without them)"
+    item="$(env_value OTDOTS_IMAGE_TAG)"
+    echo "  To install again on this data, run the installer again: it goes on with ${item:-the version you give with --tag}, or with a newer one you give with --tag."
+    echo "  To delete the data too, run it with --uninstall."
+  elif [ "${#left[@]}" -gt 0 ] && [[ " ${left[*]} " == *" $DATA/"* ]]; then
+    # .env stays while data does: its passwords open it, and a second run needs it.
+    warn "some data could not be deleted, so $DIR is kept. Delete it with sudo, or run this again."
+    failed=1
+  else
+    rm -f otdots-deploy.yml otdots-deploy.yml.new .env "$RECORD"
+    cd /
+    rmdir "$DIR" 2>/dev/null || left+=("$DIR (holds other files)")
+    [ ! -d "$DATA" ] || rmdir "$DATA" 2>/dev/null || [ "${#others[@]}" -gt 0 ] || left+=("$DATA")
+    echo
+    echo "OTdots is removed."
+  fi
+  [ "${#left[@]}" -eq 0 ] || { echo; list "Left" "${left[@]}"; }
+  case " ${folders[*]-} " in
+    *" connector-builds "*) echo; echo "Docker may still hold what it downloaded to build connectors; this installer does not delete that." ;;
+  esac
+  if [ "${#LEFT_IMAGES[@]}" -gt 0 ]; then
+    echo
+    echo "These images may be used by other software, or are other OTdots versions, and were left:"
+    echo "  docker image rm ${LEFT_IMAGES[*]}"
+  fi
+  return "$failed"
+}
+
+list() { # title items
+  local title="$1"; shift
+  [ $# -gt 0 ] || return 0
+  printf '  %s:\n' "$title"
+  printf '    %s\n' "$@"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) HOST_NAME="${2:?--host needs a name}"; shift 2 ;;
@@ -390,17 +763,35 @@ while [ $# -gt 0 ]; do
       OFFER_TEXTS[${#OFFER_APPS[@]}-1]="${2:?--offer-description needs a text}"; shift 2 ;;
     --offer-connector) OFFER_CONNECTORS+=("${2:?--offer-connector needs an address or a file}"); shift 2 ;;
     --build-connector) BUILD_CONNECTORS+=("${2:?--build-connector needs <address>#<tag>}"); shift 2 ;;
+    --update) UPDATE=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --keep-data) KEEP_DATA=1; shift ;;
+    --yes) YES=1; shift ;;
     -h|--help)
       echo "Options: --host <name>  --dir <folder>  --tag <tag>  --file <otdots-deploy.yml>"
       echo "         --offer-app <address|file>  --offer-description <text>  --offer-connector <address|file>"
       echo "         --build-connector <address>#<tag>"
+      echo "         --update                    newest images of the installed version, or of --tag; keeps all data"
+      echo "         --uninstall [--keep-data] [--yes]"
+      echo "                                     remove OTdots and its data, after you type yes"
       echo "See https://github.com/otdots/otdots-deploy#readme"
       exit 0 ;;
     *) fail "unknown option: $1 (see --help)" ;;
   esac
 done
 
+[ "$UPDATE$UNINSTALL" != 11 ] || fail "give --update or --uninstall, not both."
+[ "$UNINSTALL" = 1 ] || [ "$KEEP_DATA$YES" = 00 ] || fail "--keep-data and --yes go with --uninstall."
+if [ "$UNINSTALL" = 1 ]; then
+  uninstall
+  return 0
+fi
+
 # The version and the console name go into .env as they are: only plain names pass.
+local TAG_GIVEN="$TAG"
+[ "$UPDATE" = 0 ] || [ -n "$TAG" ] || TAG="$(env_value OTDOTS_IMAGE_TAG)"
+# Data an --uninstall --keep-data left goes on with its own version, never with an older one.
+if [ -z "$TAG" ] && grep -qx kept "$DIR/$RECORD" 2>/dev/null; then TAG="$(env_value OTDOTS_IMAGE_TAG)"; fi
 if [ -z "$TAG" ]; then
   [ "$DEFAULT_TAG" != "REPLACE-WITH-RELEASE-TAG" ] \
     || fail "this installer does not name an OTdots version yet. Give one with --tag, e.g.: curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash -s -- --tag <version>"
@@ -409,7 +800,7 @@ fi
 [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "not an image tag: $TAG (letters, digits, '.', '_' and '-' only)."
 # A name other computers can reach resolves to an address outside 127.0.0.0/8; a name
 # only this machine knows (Ubuntu's "<name>.localdomain" in /etc/hosts) resolves to 127.0.1.1.
-name_leaves_machine() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | grep -qv '^127\.'; }
+name_leaves_machine() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | grep -v '^127\.' >/dev/null; }
 # The address this machine uses on its network: the source of its default route.
 machine_address() {
   local a
@@ -441,10 +832,18 @@ case "$(uname -m)" in
   x86_64|amd64) ;;
   *) fail "the OTdots images are published for amd64 (x86_64) only; this machine is $(uname -m)." ;;
 esac
-command -v docker >/dev/null 2>&1 || fail "Docker is not installed. Install Docker Engine: https://docs.docker.com/engine/install/"
-docker info >/dev/null 2>&1 || fail "this user cannot use Docker. Add it to the docker group (sudo usermod -aG docker \$USER), log in again, and rerun."
+need_docker
 docker compose version >/dev/null 2>&1 || fail "the Docker Compose plugin is missing. Install it: https://docs.docker.com/compose/install/linux/"
 command -v curl >/dev/null 2>&1 || [ -n "$LOCAL_FILE" ] || fail "curl is not installed."
+
+if [ "$UPDATE" = 1 ]; then
+  enter_install
+  find_containers
+  check_home
+  if [ ! -f .env ] || [ ! -f otdots-deploy.yml ] || [ ! -d "$DATA/datumcore" ]; then
+    fail "there is no complete install in $DIR with its data in $DATA. Run the installer without --update, as the user who installed it."
+  fi
+fi
 
 mem_gb=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
 [ "$mem_gb" -ge 7 ] || fail "OTdots needs at least 8 GB of memory; this machine has ${mem_gb} GB."
@@ -457,6 +856,8 @@ disk_gb=$(df -Pk "$DATA" | awk 'NR==2 {printf "%d", $4/1024/1024}')
 
 UPGRADE=0
 case " $(docker ps --format '{{.Names}}' | tr '\n' ' ') " in *" datumcore "*) UPGRADE=1 ;; esac
+# OTdots may be half stopped: its own web server then holds the ports.
+[ "$UPDATE" = 0 ] || [ -z "$(docker ps -q --filter "label=com.docker.compose.project=${PROJECT:--}")" ] || UPGRADE=1
 if [ "$UPGRADE" = 0 ] && command -v ss >/dev/null 2>&1; then
   for p in 80 443 4222 18883; do
     if [ -n "$(ss -Hltn "sport = :$p")" ]; then
@@ -464,6 +865,7 @@ if [ "$UPGRADE" = 0 ] && command -v ss >/dev/null 2>&1; then
     fi
   done
 fi
+if [ "$UPDATE" = 1 ] || grep -qx kept "$DIR/$RECORD" 2>/dev/null; then UPGRADE=1; fi
 echo "Linux amd64, Docker $(docker version --format '{{.Server.Version}}'), ${mem_gb} GB memory, ${disk_gb} GB free."
 
 # --- 2. The compose file ----------------------------------------------------
@@ -477,6 +879,13 @@ else
   get "$REPO_RAW/otdots-deploy.yml" otdots-deploy.yml.new || fail "could not download $REPO_RAW/otdots-deploy.yml"
 fi
 grep -q 'datumcore' otdots-deploy.yml.new || fail "the downloaded otdots-deploy.yml is not the OTdots compose file."
+if [ "$UPDATE" = 1 ]; then
+  # Before anything is changed: a version that cannot be downloaded leaves the install as it is.
+  say "Downloading the images of $TAG"
+  record_images -f otdots-deploy.yml.new
+  OTDOTS_IMAGE_TAG="$TAG" docker compose -f otdots-deploy.yml.new pull --quiet \
+    || { rm -f otdots-deploy.yml.new; fail "could not download the images of $TAG. Nothing was changed."; }
+fi
 mv otdots-deploy.yml.new otdots-deploy.yml
 
 # --- 3. .env, once; the version every run ---------------------------------------
@@ -524,10 +933,14 @@ fi
 echo "OTdots version: $TAG"
 
 # --- 4. Start -----------------------------------------------------------------
-say "Downloading the images (the first time takes a few minutes)"
-docker compose pull --quiet
+if [ "$UPDATE" = 0 ]; then
+  say "Downloading the images (the first time takes a few minutes)"
+  record_images
+  docker compose pull --quiet
+fi
 say "Starting OTdots"
 docker compose up -d --remove-orphans
+[ ! -f "$RECORD" ] || sed -i '/^kept$/d' "$RECORD"
 
 say "Waiting for OTdots core"
 origin=$(sed -n 's/^OTDOTS_CONSOLE_ORIGIN=//p' .env)
@@ -586,6 +999,10 @@ else
   echo "    cd $DIR && docker compose exec datumcore ./datumcore setup-code"
 fi
 [ "${#OFFERED_NAMES[@]}" -eq 0 ] || echo "  Offered:  ${OFFERED_NAMES[*]} (sign in, open Apps, Ready to import)"
+if [ "$UPDATE" = 1 ] && [ -z "$TAG_GIVEN" ] && [ "$TAG" != "$DEFAULT_TAG" ] \
+  && [ "$(printf '%s\n' "$TAG" "$DEFAULT_TAG" | sort -V | tail -1)" = "$DEFAULT_TAG" ]; then
+  echo "  Version:  still $TAG. There is a newer one, $DEFAULT_TAG; to move to it, add --tag $DEFAULT_TAG."
+fi
 echo "  Files:    $DIR (keep .env private)   Data: $DATA"
 }
 

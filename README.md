@@ -1,7 +1,7 @@
 # otdots-deploy
 
-Install or upgrade the OTdots platform on one Linux machine with one command, and optionally lay
-apps beside it, ready to import.
+Install, update or remove the OTdots platform on one Linux machine with one command, and
+optionally lay apps beside it, ready to import.
 
 ```
 curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash
@@ -47,6 +47,10 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--offer-description <text>` | One sentence for the card of the `--offer-app` just before it. Only for an address: a `.tar.gz` carries its own description. No quotes, backslashes or line breaks. |
 | `--offer-connector <address\|file>` | A signed connector package an offered app needs, named `<id>-<version>-linux-<arch>.otconn`. May be given several times. |
 | `--build-connector <address>#<tag>` | Build a connector on this machine from its public Git repository at a tag, not signed, and offer it (see below). May be given several times. |
+| `--update` | Update this install and keep all its data (see [Update](#update)). |
+| `--uninstall` | Remove OTdots and its data, after you type `yes` (see [Remove](#remove)). |
+| `--keep-data` | With `--uninstall`: keep the data. |
+| `--yes` | With `--uninstall`: do not ask. For scripts. |
 | `--help` | List the options. |
 
 Without `--tag` the installer runs the newest released OTdots version (`latest-amd64`, which
@@ -63,12 +67,63 @@ It keeps the data, the licence, the keys, the sign-ins and `.env`: the console a
 database passwords are made once, on the first install, and never replaced. To stay on a
 version, give the same `--tag` on every run.
 
+## Update
+
+```
+curl -fsSL https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash -s -- --update
+```
+
+It downloads the newest images of the version this install runs (`OTDOTS_IMAGE_TAG` in `.env`)
+and the newer `otdots-deploy.yml`, and restarts what changed. A version with a date or a full
+number in its name does not change once published; to move to another version, name it:
+
+```
+curl -fsSL https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash -s -- --update --tag <version>
+```
+
+- **Keeps** all data, the licence, the keys, the sign-ins, and the console address and
+  passwords in `.env`. Only the version in `.env` changes, and only with `--tag`.
+- **Replaces** `otdots-deploy.yml`, so your own changes to that file are lost.
+- If the images cannot be downloaded, nothing is changed. If OTdots is not installed, it says so
+  and stops.
+
+The difference from running the installer again without options: that moves to the version the
+installer names, `--update` stays on the one you have.
+
+## Remove
+
+```
+curl -fsSL https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.sh | bash -s -- --uninstall
+```
+
+It lists what it will delete and asks you to type `yes`; any other answer deletes nothing. **The
+data cannot be brought back.** Make a backup first if you may need it, and store it
+with its recovery key on another machine: the keys here are deleted too.
+
+- **Deletes** the containers of this install (also those the platform started itself: the edge,
+  apps and editors), their networks and volumes, the data in `~/otdots` with the licence and the
+  keys, the images the installer downloaded, the `otdots/*` images of the installed version,
+  and the install folder `~/otdots-deploy`.
+- **Leaves** everything else: other containers, volumes and images, database images that were
+  on the machine before, images another container uses, and files in `~/otdots` or `~/otdots-deploy`
+  that this installer did not make. An install made by an earlier installer has no list of what it
+  downloaded, so the database images and older OTdots versions stay; the command to delete them
+  is printed. What Docker downloaded for `--build-connector` stays too.
+
+Add `--keep-data` to keep the data in `~/otdots`, the volumes and `~/otdots-deploy/.env`, whose
+passwords open the data. To go on with that data, run the installer again: it takes the version you
+had, or a newer one you give with `--tag`. `--uninstall` deletes it as well.
+
+Without a terminal, for example in a script, it refuses unless you add `--yes`, which deletes
+without asking. An install in another folder needs the same `--dir` as when it was installed.
+
 ## Where things live
 
 | Path | Holds |
 |---|---|
 | `~/otdots-deploy/otdots-deploy.yml` | the compose file (replaced on every run) |
 | `~/otdots-deploy/.env` | the console address, this install's own database passwords and the OTdots version. Keep it private; never share it. |
+| `~/otdots-deploy/.otdots-installed` | the images this installer downloaded, for `--uninstall` |
 | `~/otdots/` | all data, the licence and the keys |
 | `~/otdots/offered/` | apps and connectors laid beside the install (read-only to the platform) |
 
