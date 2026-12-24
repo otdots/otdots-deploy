@@ -49,14 +49,14 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--build-connector <address>#<tag>` | Build a connector on this machine from its public Git repository at a tag, not signed, and offer it (see below). May be given several times. |
 | `--help` | List the options. |
 
-Without `--tag` the installer runs the version it names (`DEFAULT_TAG` in `install.sh`, now
-`0.86.0-dev-20261223-amd64`). Give `--tag` to run another published OTdots version that supports
-offered apps.
+Without `--tag` the installer runs the newest released OTdots version (`latest-amd64`, which
+moves with each release). Give `--tag` to run a fixed published version that supports offered
+apps, for example `--tag 0.87.0-amd64`.
 
 ## Running it again: upgrade
 
 Run the same command again to upgrade. It takes the newer `otdots-deploy.yml` from this
-repository and the images of the version it names (or of `--tag`), and restarts what changed.
+repository and the newest released images (or those of `--tag`), and restarts what changed.
 The compose file always comes from this repository's `main` branch, whatever `--tag` names;
 to keep an earlier one, give it with `--file`.
 It keeps the data, the licence, the keys, the sign-ins and `.env`: the console address and the
