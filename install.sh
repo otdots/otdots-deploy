@@ -31,7 +31,8 @@
 #                   (or of --tag, which .env then keeps). Data, passwords and licence stay.
 #   --uninstall     remove the install in --dir: containers, networks, volumes, data and images.
 #                   Lists them first and deletes only after you type yes.
-#   --keep-data     with --uninstall: keep the data, the volumes and .env (its passwords open the data)
+#   --keep-data     with --uninstall: keep the data, the volumes, .env (its passwords open the data)
+#                   and the images, so installing the same version again downloads nothing
 #   --yes           with --uninstall: do not ask, for scripts
 #
 # Nothing offered is imported by itself: a person imports it on the Apps page. An offer
@@ -69,8 +70,11 @@ UNINSTALL=0
 KEEP_DATA=0
 YES=0
 # In --dir: the images this installer downloaded that were not on the machine before, and the
-# volumes an --uninstall --keep-data left. One "image <name>" or "volume <name>" a line.
+# images and volumes an --uninstall --keep-data left. One "image <name>" or "volume <name>" a line.
 RECORD=.otdots-installed
+# In --dir, only after a download that failed: what Docker said.
+PULL_LOG=otdots-pull.log
+LIMIT_REACHED="Docker Hub's download limit was reached for this machine (anonymous downloads are limited). Nothing was changed. Try again in a few hours, or sign in first with: docker login"
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -408,7 +412,8 @@ enter_install() {
   local given="$DIR"
   DIR="$(cd "$DIR" 2>/dev/null && pwd)" || fail "OTdots is not installed in $given: there is no such folder. Name its folder with --dir <folder>."
   cd "$DIR"
-  if ! grep -q '^OTDOTS_' .env 2>/dev/null && ! grep -q 'otdots/datumcore' otdots-deploy.yml 2>/dev/null; then
+  # The record alone is what a first install leaves whose download stopped half-way.
+  if [ ! -f "$RECORD" ] && ! grep -q '^OTDOTS_' .env 2>/dev/null && ! grep -q 'otdots/datumcore' otdots-deploy.yml 2>/dev/null; then
     fail "OTdots is not installed in $DIR. Name its folder with --dir <folder>."
   fi
 }
@@ -507,14 +512,51 @@ check_home() {
   [ "$FOUND_DATA" = 1 ] || fail "the OTdots in $DIR does not keep its data in $DATA. Run this as the user who installed it."
 }
 
-# Before a pull: which images of the compose file are not on this machine yet.
-record_images() { # compose options
-  local image
+# docker compose on the downloaded otdots-deploy.yml.new, before it and .env are in place. Before
+# the first install there are no passwords yet; Compose only wants them to be set.
+compose_new() (
+  files="${COMPOSE_FILE:-$(env_value COMPOSE_FILE)}"; files="${files//[\"\']/}"; files="${files:-otdots-deploy.yml}"
+  export COMPOSE_FILE="${files//otdots-deploy.yml/otdots-deploy.yml.new}" OTDOTS_IMAGE_TAG="$TAG"
+  [ -f .env ] || export OTDOTS_CLICKHOUSE_PASSWORD=none OTDOTS_POSTGRES_PASSWORD=none OTDOTS_POSTGRES_APP_PASSWORD=none
+  docker compose "$@"
+)
+
+limit_reached() { grep -qiE 'toomanyrequests|too many requests|pull rate limit' "$1"; }
+
+# Before anything is changed: images that cannot be downloaded leave the machine as it was.
+download_images() {
+  local image images id missing=() present=()
+  images="$(compose_new config --images 2>/dev/null | sort -u || true)"
   while IFS= read -r image; do
     [ -n "$image" ] || continue
-    docker image inspect "$image" >/dev/null 2>&1 && continue
+    if id="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null)"; then present+=("$id $image"); else missing+=("$image"); fi
+  done <<<"$images"
+  if [ "$UPDATE" = 0 ] && [ -n "$images" ] && [ "${#missing[@]}" -eq 0 ] && grep -qx kept "$RECORD" 2>/dev/null; then
+    say "The images of $TAG are still on this machine; nothing to download"
+    return 0
+  fi
+  say "Downloading the images of $TAG (the first time takes a few minutes)"
+  # Noted before the download, so that an interrupted one is known too.
+  for image in ${missing[@]+"${missing[@]}"}; do
     grep -qxF "image $image" "$RECORD" 2>/dev/null || echo "image $image" >> "$RECORD"
-  done < <(OTDOTS_IMAGE_TAG="$TAG" docker compose "$@" config --images 2>/dev/null | sort -u)
+  done
+  if compose_new pull --quiet > "$PULL_LOG" 2>&1; then rm -f "$PULL_LOG"; return 0; fi
+
+  rm -f otdots-deploy.yml.new
+  # A name that already moved to a newer image goes back: the platform starts apps by these names.
+  for image in ${present[@]+"${present[@]}"}; do
+    docker tag "${image%% *}" "${image#* }" >/dev/null 2>&1 || true
+  done
+  for image in ${missing[@]+"${missing[@]}"}; do
+    docker image inspect "$image" >/dev/null 2>&1 && continue
+    grep -vxF "image $image" "$RECORD" > "$RECORD.new" || true
+    mv "$RECORD.new" "$RECORD"
+  done
+  [ -s "$RECORD" ] || rm -f "$RECORD"
+  ! limit_reached "$PULL_LOG" || fail "$LIMIT_REACHED
+(What Docker said is in $DIR/$PULL_LOG.)"
+  tail -n 15 "$PULL_LOG" >&2 || true
+  fail "could not download the images of $TAG. Nothing was changed. What Docker said is in $DIR/$PULL_LOG."
 }
 
 # The images to delete, into IMAGES: the recorded ones, and the otdots/* ones of this install's
@@ -592,7 +634,7 @@ find_networks_and_volumes() {
 CLEANER=postgres:16
 
 uninstall() {
-  local f item answer="" failed=0 folders=() others=() left=() pass
+  local f item out answer="" failed=0 folders=() others=() left=() pass
 
   need_docker
   enter_install
@@ -609,7 +651,7 @@ uninstall() {
     case " $DATA_FOLDERS " in
       *" ${f##*/} "*) if [ -L "$f" ]; then others+=("$f (a link; what it leads to stays)"); else folders+=("${f##*/}"); fi ;;
       *)
-        if [ "$DIR" = "$DATA" ]; then case "${f##*/}" in .env | otdots-deploy.yml | "$RECORD") continue ;; esac; fi
+        if [ "$DIR" = "$DATA" ]; then case "${f##*/}" in .env | otdots-deploy.yml | "$RECORD" | "$PULL_LOG") continue ;; esac; fi
         [ "$f" = "$DIR" ] || others+=("$f") ;;
     esac
   done
@@ -632,8 +674,8 @@ uninstall() {
     list "Volumes" ${VOLUMES[@]+"${VOLUMES[@]}"}
     list "Data, with the licence and the keys" ${folders[@]+"${folders[@]/#/$DATA/}"}
   fi
-  list "Images" ${IMAGES[@]+"${IMAGES[@]}"}
   if [ "$KEEP_DATA" = 0 ]; then
+    list "Images" ${IMAGES[@]+"${IMAGES[@]}"}
     list "Install folder" "$DIR (otdots-deploy.yml, .env)"
   else
     list "Compose file" "$DIR/otdots-deploy.yml"
@@ -642,6 +684,7 @@ uninstall() {
     list "Data, with the licence and the keys" ${folders[@]+"${folders[@]/#/$DATA/}"}
     list "Volumes" ${VOLUMES[@]+"${VOLUMES[@]}"}
     list "The passwords that open the data" "$DIR/.env"
+    list "Images" ${IMAGES[@]+"${IMAGES[@]}"}
   fi
   if [ "$KEEP_DATA" = 0 ] && [ "${#others[@]}" -gt 0 ]; then
     echo; list "Not touched, not made by this installer" "${others[@]}"
@@ -660,12 +703,20 @@ uninstall() {
 
   if [ "$KEEP_DATA" = 0 ] && [ "${#folders[@]}" -gt 0 ] && ! docker image inspect "$CLEANER" >/dev/null 2>&1; then
     say "Downloading $CLEANER, which deletes the data files this user may not"
-    docker pull --quiet "$CLEANER" >/dev/null || fail "could not download $CLEANER. Nothing was deleted."
+    if ! out="$(docker pull --quiet "$CLEANER" 2>&1)"; then
+      ! limit_reached /dev/stdin <<<"$out" || fail "$LIMIT_REACHED"
+      printf '%s\n' "$out" >&2
+      fail "could not download $CLEANER. Nothing was deleted."
+    fi
     IMAGES+=("$CLEANER")
   fi
   if [ "$KEEP_DATA" = 1 ]; then
     for item in ${VOLUMES[@]+"${VOLUMES[@]}"}; do
       grep -qxF "volume $item" "$RECORD" 2>/dev/null || echo "volume $item" >> "$RECORD"
+    done
+    # A later --uninstall finds them here: otdots-deploy.yml, which names them, is deleted now.
+    for item in ${IMAGES[@]+"${IMAGES[@]}"}; do
+      grep -qxF "image $item" "$RECORD" 2>/dev/null || echo "image $item" >> "$RECORD"
     done
   fi
 
@@ -702,30 +753,33 @@ uninstall() {
     fi
   fi
 
-  say "Deleting the images"
-  for item in ${IMAGES[@]+"${IMAGES[@]}"}; do
-    # Without force: Docker keeps an image another container uses.
-    docker image rm "${item%% *}" >/dev/null 2>&1 || ! docker image inspect "${item%% *}" >/dev/null 2>&1 || left+=("image $item (in use)")
-  done
+  if [ "$KEEP_DATA" = 0 ]; then
+    say "Deleting the images"
+    for item in ${IMAGES[@]+"${IMAGES[@]}"}; do
+      # Without force: Docker keeps an image another container uses.
+      docker image rm "${item%% *}" >/dev/null 2>&1 || ! docker image inspect "${item%% *}" >/dev/null 2>&1 || left+=("image $item (in use)")
+    done
+  fi
 
   if [ "$KEEP_DATA" = 1 ]; then
-    rm -f otdots-deploy.yml otdots-deploy.yml.new
+    rm -f otdots-deploy.yml otdots-deploy.yml.new "$PULL_LOG"
     # "kept" tells the next install that this is no first start.
-    [ ! -f "$RECORD" ] || sed -i '/^image /d; /^kept$/d' "$RECORD"
+    [ ! -f "$RECORD" ] || sed -i '/^kept$/d' "$RECORD"
     echo kept >> "$RECORD"
     echo
-    echo "OTdots is removed; its data is kept."
+    echo "OTdots is removed; its data and its images are kept."
     echo "  Data:      $DATA"
     echo "  Passwords: $DIR/.env (the data cannot be opened without them)"
     item="$(env_value OTDOTS_IMAGE_TAG)"
     echo "  To install again on this data, run the installer again: it goes on with ${item:-the version you give with --tag}, or with a newer one you give with --tag."
-    echo "  To delete the data too, run it with --uninstall."
+    echo "  The same version needs no new download: its images are still on this machine."
+    echo "  To delete the data and the images too, run it with --uninstall."
   elif [ "${#left[@]}" -gt 0 ] && [[ " ${left[*]} " == *" $DATA/"* ]]; then
     # .env stays while data does: its passwords open it, and a second run needs it.
     warn "some data could not be deleted, so $DIR is kept. Delete it with sudo, or run this again."
     failed=1
   else
-    rm -f otdots-deploy.yml otdots-deploy.yml.new .env "$RECORD"
+    rm -f otdots-deploy.yml otdots-deploy.yml.new .env "$RECORD" "$PULL_LOG"
     cd /
     rmdir "$DIR" 2>/dev/null || left+=("$DIR (holds other files)")
     [ ! -d "$DATA" ] || rmdir "$DATA" 2>/dev/null || [ "${#others[@]}" -gt 0 ] || left+=("$DATA")
@@ -738,8 +792,13 @@ uninstall() {
   esac
   if [ "${#LEFT_IMAGES[@]}" -gt 0 ]; then
     echo
-    echo "These images may be used by other software, or are other OTdots versions, and were left:"
-    echo "  docker image rm ${LEFT_IMAGES[*]}"
+    if [ "$KEEP_DATA" = 1 ]; then
+      echo "These images may be used by other software, or are other OTdots versions. They stay too, and --uninstall leaves them; a new install uses those it needs:"
+      printf '  %s\n' "${LEFT_IMAGES[@]}"
+    else
+      echo "These images may be used by other software, or are other OTdots versions, and were left:"
+      echo "  docker image rm ${LEFT_IMAGES[*]}"
+    fi
   fi
   return "$failed"
 }
@@ -773,7 +832,8 @@ while [ $# -gt 0 ]; do
       echo "         --build-connector <address>#<tag>"
       echo "         --update                    newest images of the installed version, or of --tag; keeps all data"
       echo "         --uninstall [--keep-data] [--yes]"
-      echo "                                     remove OTdots and its data, after you type yes"
+      echo "                                     remove OTdots, its data and its images, after you type yes;"
+      echo "                                     --keep-data keeps the data and the images"
       echo "See https://github.com/otdots/otdots-deploy#readme"
       exit 0 ;;
     *) fail "unknown option: $1 (see --help)" ;;
@@ -871,6 +931,7 @@ echo "Linux amd64, Docker $(docker version --format '{{.Server.Version}}'), ${me
 # --- 2. The compose file ----------------------------------------------------
 mkdir -p "$DIR"
 cd "$DIR"
+DIR="$PWD"
 if [ -n "$LOCAL_FILE" ]; then
   say "Using $LOCAL_FILE"
   cp "$LOCAL_FILE" otdots-deploy.yml.new
@@ -879,23 +940,14 @@ else
   get "$REPO_RAW/otdots-deploy.yml" otdots-deploy.yml.new || fail "could not download $REPO_RAW/otdots-deploy.yml"
 fi
 grep -q 'datumcore' otdots-deploy.yml.new || fail "the downloaded otdots-deploy.yml is not the OTdots compose file."
-if [ "$UPDATE" = 1 ]; then
-  # Before anything is changed: a version that cannot be downloaded leaves the install as it is.
-  say "Downloading the images of $TAG"
-  record_images -f otdots-deploy.yml.new
-  OTDOTS_IMAGE_TAG="$TAG" docker compose -f otdots-deploy.yml.new pull --quiet \
-    || { rm -f otdots-deploy.yml.new; fail "could not download the images of $TAG. Nothing was changed."; }
-fi
-mv otdots-deploy.yml.new otdots-deploy.yml
 
-# --- 3. .env, once; the version every run ---------------------------------------
-random() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+# --- 3. The images ----------------------------------------------------------------
+# What .env needs is checked first, so that nobody waits for a download that ends in a refusal.
 if [ -f .env ]; then
   for k in OTDOTS_CLICKHOUSE_PASSWORD OTDOTS_POSTGRES_PASSWORD OTDOTS_POSTGRES_APP_PASSWORD; do
     grep -q "^$k=." .env || fail "$DIR/.env has no $k. It was not written by this installer; add the database passwords this install was started with, then rerun."
   done
   [ -z "$HOST_NAME" ] || warn "--host is ignored: $DIR/.env keeps the console address it has. Change OTDOTS_CONSOLE_ORIGIN there to move it."
-  say "Keeping $DIR/.env (console address and database passwords unchanged)"
 else
   if [ -d "$DATA/datumcore/postgres/data" ] || [ -d "$DATA/datumcore/clickhouse/data" ]; then
     fail "$DATA already holds OTdots data from an install this installer did not make, and its database passwords are unknown. Write them into $DIR/.env yourself, or move $DATA away to start fresh."
@@ -912,6 +964,15 @@ else
     fi
     valid_host "$HOST_NAME" || fail "this machine's name, $HOST_NAME, cannot be a console address. Give one with --host <name>."
   fi
+fi
+download_images
+
+# --- 4. The compose file and .env, once; the version every run ------------------
+mv otdots-deploy.yml.new otdots-deploy.yml
+random() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+if [ -f .env ]; then
+  say "Keeping $DIR/.env (console address and database passwords unchanged)"
+else
   say "Writing $DIR/.env (console at https://$HOST_NAME, new random database passwords)"
   umask 077
   cat > .env <<EOF
@@ -932,12 +993,7 @@ else
 fi
 echo "OTdots version: $TAG"
 
-# --- 4. Start -----------------------------------------------------------------
-if [ "$UPDATE" = 0 ]; then
-  say "Downloading the images (the first time takes a few minutes)"
-  record_images
-  docker compose pull --quiet
-fi
+# --- 5. Start -----------------------------------------------------------------
 say "Starting OTdots"
 docker compose up -d --remove-orphans
 [ ! -f "$RECORD" ] || sed -i '/^kept$/d' "$RECORD"
@@ -959,7 +1015,7 @@ for _ in $(seq 1 120); do
   sleep 5
 done
 
-# --- 5. The offers --------------------------------------------------------------
+# --- 6. The offers --------------------------------------------------------------
 if [ "$(( ${#OFFER_APPS[@]} + ${#OFFER_CONNECTORS[@]} + ${#BUILD_CONNECTORS[@]} ))" -gt 0 ]; then
   say "Laying the apps and connectors to import"
   if ! grep -q '/datumspace/offered' otdots-deploy.yml; then

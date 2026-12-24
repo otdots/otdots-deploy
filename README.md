@@ -49,7 +49,7 @@ curl -fsSL --proto '=https' https://raw.githubusercontent.com/otdots/otdots-depl
 | `--build-connector <address>#<tag>` | Build a connector on this machine from its public Git repository at a tag, not signed, and offer it (see below). May be given several times. |
 | `--update` | Update this install and keep all its data (see [Update](#update)). |
 | `--uninstall` | Remove OTdots and its data, after you type `yes` (see [Remove](#remove)). |
-| `--keep-data` | With `--uninstall`: keep the data. |
+| `--keep-data` | With `--uninstall`: keep the data and the images. |
 | `--yes` | With `--uninstall`: do not ask. For scripts. |
 | `--help` | List the options. |
 
@@ -86,6 +86,10 @@ curl -fsSL https://raw.githubusercontent.com/otdots/otdots-deploy/main/install.s
 - **Replaces** `otdots-deploy.yml`, so your own changes to that file are lost.
 - If the images cannot be downloaded, nothing is changed. If OTdots is not installed, it says so
   and stops.
+- **Docker Hub's download limit.** Docker Hub limits how much a machine may download without
+  signing in. When the limit is reached, the installer says so and changes nothing. Try again in
+  a few hours, or sign in first with `docker login`. The same goes for a first install and for
+  running the installer again.
 
 The difference from running the installer again without options: that moves to the version the
 installer names, `--update` stays on the one you have.
@@ -110,9 +114,11 @@ with its recovery key on another machine: the keys here are deleted too.
   downloaded, so the database images and older OTdots versions stay; the command to delete them
   is printed. What Docker downloaded for `--build-connector` stays too.
 
-Add `--keep-data` to keep the data in `~/otdots`, the volumes and `~/otdots-deploy/.env`, whose
-passwords open the data. To go on with that data, run the installer again: it takes the version you
-had, or a newer one you give with `--tag`. `--uninstall` deletes it as well.
+Add `--keep-data` to keep the data in `~/otdots`, the volumes, `~/otdots-deploy/.env`, whose
+passwords open the data, and the images. To go on with that data, run the installer again: it takes
+the version you had, or a newer one you give with `--tag`. The same version downloads nothing,
+because its images are still there; run `--update` afterwards for newer images of it. `--uninstall`
+without `--keep-data` deletes the data and the images as well, also later.
 
 Without a terminal, for example in a script, it refuses unless you add `--yes`, which deletes
 without asking. An install in another folder needs the same `--dir` as when it was installed.
@@ -123,7 +129,8 @@ without asking. An install in another folder needs the same `--dir` as when it w
 |---|---|
 | `~/otdots-deploy/otdots-deploy.yml` | the compose file (replaced on every run) |
 | `~/otdots-deploy/.env` | the console address, this install's own database passwords and the OTdots version. Keep it private; never share it. |
-| `~/otdots-deploy/.otdots-installed` | the images this installer downloaded, for `--uninstall` |
+| `~/otdots-deploy/.otdots-installed` | the images this installer downloaded and what `--keep-data` left, for `--uninstall` |
+| `~/otdots-deploy/otdots-pull.log` | only after a download that failed: what Docker said |
 | `~/otdots/` | all data, the licence and the keys |
 | `~/otdots/offered/` | apps and connectors laid beside the install (read-only to the platform) |
 
