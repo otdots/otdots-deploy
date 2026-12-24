@@ -49,7 +49,8 @@ services:
     container_name: core-dgraph-zero
     networks:
       - app-network
-    command: "dgraph zero --my=core-zero:5080"
+    # Usage reports to the makers off. The quotes matter: compose cuts a command at a bare ";".
+    command: "dgraph zero --my=core-zero:5080 --telemetry 'reports=false;sentry=false'"
     volumes:
       - ~/otdots/datumcore/dgraph/zero:/dgraph
     ports:
@@ -67,7 +68,7 @@ services:
       - core-zero
     networks:
       - app-network
-    command: "dgraph alpha --my=core-alpha:7080 --zero=core-zero:5080 --security whitelist=0.0.0.0/0"
+    command: "dgraph alpha --my=core-alpha:7080 --zero=core-zero:5080 --security whitelist=0.0.0.0/0 --telemetry 'reports=false;sentry=false'"
     volumes:
       - ~/otdots/datumcore/dgraph/alpha:/dgraph
     ports:
@@ -84,7 +85,8 @@ services:
     container_name: edge-dgraph-zero
     networks:
       - app-network
-    command: "dgraph zero --my=edge-zero:5080"
+    # Usage reports to the makers off. The quotes matter: compose cuts a command at a bare ";".
+    command: "dgraph zero --my=edge-zero:5080 --telemetry 'reports=false;sentry=false'"
     volumes:
       - ~/otdots/datumedge/dgraph/zero:/dgraph
     ports:
@@ -109,7 +111,7 @@ services:
     # secrets/dgraph-acl on first start, then runs the alpha with --acl. The edge
     # logs in as galaxy groot and rotates its default password. Only dgraph-acl/
     # is bound, never the credential store beside it.
-    command: ["sh", "-c", "umask 077; f=/dgraph-acl/hmac_secret; if [ ! -s \"$$f\" ]; then head -c 192 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 64 > \"$$f.tmp\" && chown \"$$(stat -c %u:%g /dgraph-acl)\" \"$$f.tmp\" && mv \"$$f.tmp\" \"$$f\"; fi; exec dgraph alpha --my=edge-alpha:7080 --zero=edge-zero:5080 --security whitelist=0.0.0.0/0 --acl \"secret-file=$$f\""]
+    command: ["sh", "-c", "umask 077; f=/dgraph-acl/hmac_secret; if [ ! -s \"$$f\" ]; then head -c 192 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 64 > \"$$f.tmp\" && chown \"$$(stat -c %u:%g /dgraph-acl)\" \"$$f.tmp\" && mv \"$$f.tmp\" \"$$f\"; fi; exec dgraph alpha --my=edge-alpha:7080 --zero=edge-zero:5080 --security whitelist=0.0.0.0/0 --telemetry \"reports=false;sentry=false\" --acl \"secret-file=$$f\""]
     volumes:
       - ~/otdots/datumedge/dgraph/alpha:/dgraph
       - ~/otdots/datumedge/coreedge-xuid/secrets/dgraph-acl:/dgraph-acl
@@ -371,7 +373,8 @@ services:
       # including an older one that allowed self-registration.
       - SELFSERVICE_FLOWS_REGISTRATION_ENABLED=false
       - SELFSERVICE_METHODS_PROFILE_ENABLED=false
-    command: serve -c /etc/config/kratos/kratos.yml
+    # --sqa-opt-out: no usage reports to Ory.
+    command: serve -c /etc/config/kratos/kratos.yml --sqa-opt-out
     volumes:
       - ~/otdots/datumcore/kratos:/etc/config/kratos
     ports:
@@ -398,7 +401,8 @@ services:
       - "127.0.0.1:4444:4444" # Public port
       - "127.0.0.1:4445:4445" # Admin port
       - "127.0.0.1:5555:5555" # Port for hydra token user
-    command: serve -c /etc/config/hydra/hydra.yml all --dev
+    # --sqa-opt-out: no usage reports to Ory.
+    command: serve -c /etc/config/hydra/hydra.yml all --dev --sqa-opt-out
     environment:
       # DSN password must equal POSTGRES_PASSWORD on the postgres service above.
       - DSN=postgres://datumspace:${OTDOTS_POSTGRES_PASSWORD:?set OTDOTS_POSTGRES_PASSWORD in .env (install.sh writes it)}@postgres:5432/hydradb?sslmode=disable&max_conns=20&max_idle_conns=4
