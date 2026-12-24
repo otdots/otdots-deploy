@@ -37,7 +37,7 @@ set -euo pipefail
 
 # The OTdots version this installer runs when no --tag is given. The one place it is named:
 # .env gets it, and otdots-deploy.yml reads it from there.
-DEFAULT_TAG=0.86.0-dev-20261223-amd64
+DEFAULT_TAG=latest-amd64
 
 # The otconn release --build-connector packages with, from this repository's releases.
 OTCONN_VERSION=0.86.0
